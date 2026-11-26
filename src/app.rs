@@ -29,6 +29,12 @@ impl History {
         self.last(n).fold(0.0, f64::max)
     }
 
+    pub fn extend(&mut self, v: Option<f64>) {
+        if let Some(v) = v {
+            self.push(v);
+        }
+    }
+
     pub fn mean(&self, n: usize) -> Option<f64> {
         let n = n.min(self.0.len());
         (n > 0).then(|| self.last(n).sum::<f64>() / n as f64)
@@ -39,6 +45,34 @@ impl History {
 pub struct Finished {
     pub tokens: f64,
     pub speed: Option<f64>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Prompt,
+    Generating,
+}
+
+/// One slot as of the last reading.
+#[derive(Default)]
+struct SlotTrack {
+    task: Option<i64>,
+    decoded: u64,
+    busy: bool,
+    /// (time, tokens) at the first and latest readings since the current
+    /// task started producing tokens, so its speed leaves the prompt out.
+    first: Option<(Instant, u64)>,
+    latest: Option<(Instant, u64)>,
+}
+
+impl SlotTrack {
+    fn speed(&self) -> Option<f64> {
+        let ((t0, d0), (t1, d1)) = (self.first?, self.latest?);
+        let secs = t1.duration_since(t0).as_secs_f64();
+        (secs > 0.0 && d1 > d0).then(|| (d1 - d0) as f64 / secs)
+    }
 }
 
 pub struct App {
@@ -65,13 +99,12 @@ pub struct App {
     pub prompt_speeds: History,
     pub last_gen: Option<Finished>,
     pub last_prompt: Option<Finished>,
-    /// True when gen_speeds holds one point per request (from the server's
-    /// counters) rather than one per busy reading.
-    pub per_request: bool,
+    /// Speed of the requests generating right now, from their first token.
+    pub live_speed: Option<f64>,
+    pub phase: Phase,
     pub last_active: Option<Instant>,
     pub show_settings: bool,
-    /// slot id -> (task id, tokens decoded) at the previous model reading.
-    slot_progress: HashMap<i64, (Option<i64>, u64)>,
+    slots: HashMap<i64, SlotTrack>,
     /// Counter values at the previous model reading.
     counters: HashMap<&'static str, f64>,
 }
@@ -97,10 +130,11 @@ impl App {
             prompt_speeds: History::default(),
             last_gen: None,
             last_prompt: None,
-            per_request: false,
+            live_speed: None,
+            phase: Phase::Idle,
             last_active: None,
             show_settings: false,
-            slot_progress: HashMap::new(),
+            slots: HashMap::new(),
             counters: HashMap::new(),
         }
     }
@@ -147,21 +181,48 @@ impl App {
         let reply = self.finished(&snap, "tokens_predicted_total", "tokens_predicted_seconds_total", "predicted_tokens_seconds");
         let prompt = self.finished(&snap, "prompt_tokens_total", "prompt_seconds_total", "prompt_tokens_seconds");
 
-        // Live generation speed. Slots give it directly (tokens decoded since
-        // the last reading, restarting when a slot takes a new task); servers
-        // without slots only bump their counter when a request finishes.
+        // Slots report the tokens each request has produced so far, so they
+        // give both the clock-time rate and the speed while generating.
+        // Servers without slots only bump their counter when a request ends.
+        let at = snap.at.unwrap_or_else(Instant::now);
         let mut generated = 0u64;
         let mut seen = false;
+        let mut live = None;
+        let mut phase = Phase::Idle;
+        let mut done = Vec::new();
         for slot in &snap.slots {
             let Some(decoded) = slot.decoded else { continue };
             seen = true;
-            generated += match self.slot_progress.get(&slot.id) {
-                Some(&(task, before)) if task == slot.task && decoded >= before => decoded - before,
-                Some(_) => decoded,
-                // First sight of the slot: its count so far isn't from this interval.
-                None => 0,
+            let first_sight = !self.slots.contains_key(&slot.id);
+            let track = self.slots.entry(slot.id).or_default();
+            let same_task = track.task == slot.task && decoded >= track.decoded;
+            // On first sight the count so far isn't from this interval.
+            generated += match (first_sight, same_task) {
+                (true, _) => 0,
+                (false, true) => decoded - track.decoded,
+                (false, false) => decoded,
             };
-            self.slot_progress.insert(slot.id, (slot.task, decoded));
+            // The previous request ended: the slot went idle or took a new task.
+            if !first_sight && (!same_task || (track.busy && !slot.busy)) {
+                if let Some(speed) = track.speed() {
+                    done.push(Finished { tokens: track.decoded as f64, speed: Some(speed) });
+                }
+                track.first = None;
+                track.latest = None;
+            }
+            if slot.busy && decoded == 0 {
+                phase = phase.max(Phase::Prompt);
+            } else if slot.busy {
+                phase = Phase::Generating;
+                track.first.get_or_insert((at, decoded));
+                track.latest = Some((at, decoded));
+                if let Some(speed) = track.speed() {
+                    *live.get_or_insert(0.0) += speed;
+                }
+            }
+            track.task = slot.task;
+            track.decoded = decoded;
+            track.busy = slot.busy;
         }
         if let (false, Some(g)) = (seen, &reply) {
             generated = g.tokens as u64;
@@ -170,27 +231,29 @@ impl App {
             self.gen_rate = generated as f64 / dt;
             self.gen_hist.push(self.gen_rate);
         }
-
-        // Servers without the counters still get a speed chart, from the live
-        // rate while it's above zero.
-        self.per_request = snap.metric("tokens_predicted_total").is_some();
-        if !self.per_request && self.gen_rate > 0.0 {
-            self.gen_speeds.push(self.gen_rate);
+        if !seen && self.gen_rate > 0.0 {
+            phase = Phase::Generating;
         }
-        let busy = snap.slots.iter().any(|s| s.busy) || self.gen_rate > 0.0 || reply.is_some() || prompt.is_some();
-        if busy {
+        self.live_speed = live;
+        self.phase = phase;
+        if phase != Phase::Idle || reply.is_some() || prompt.is_some() {
             self.last_active = snap.at;
         }
-        if let Some(g) = reply {
-            if let Some(speed) = g.speed {
-                self.gen_speeds.push(speed);
+
+        // Per-request speeds come from the server's counters when it has them,
+        // which are exact, else from what the slots showed while generating.
+        if snap.metric("tokens_predicted_total").is_none() {
+            for d in done {
+                self.gen_speeds.extend(d.speed);
+                self.last_gen = Some(d);
             }
+        }
+        if let Some(g) = reply {
+            self.gen_speeds.extend(g.speed);
             self.last_gen = Some(g);
         }
         if let Some(p) = prompt {
-            if let Some(speed) = p.speed {
-                self.prompt_speeds.push(speed);
-            }
+            self.prompt_speeds.extend(p.speed);
             self.last_prompt = Some(p);
         }
         self.model = snap;
@@ -245,10 +308,10 @@ pub(crate) mod tests {
     use crate::model::Slot;
     use std::time::{Duration, Instant};
 
-    fn snap(at: Instant, task: i64, decoded: u64) -> Snapshot {
+    fn snap(at: Instant, task: i64, decoded: u64, busy: bool) -> Snapshot {
         Snapshot {
             at: Some(at),
-            slots: vec![Slot { id: 0, busy: true, task: Some(task), decoded: Some(decoded) }],
+            slots: vec![Slot { id: 0, busy, task: Some(task), decoded: Some(decoded) }],
             ..Default::default()
         }
     }
@@ -256,13 +319,24 @@ pub(crate) mod tests {
     #[test]
     fn generation_rate_follows_slots() {
         let t0 = Instant::now();
+        let s = |secs| t0 + Duration::from_secs(secs);
         let mut app = App::new("box".into(), "http://box:8080".into(), "llama-server".into());
-        app.on_model(snap(t0, 1, 500));
-        app.on_model(snap(t0 + Duration::from_secs(1), 1, 530));
-        assert_eq!(app.gen_rate, 30.0);
-        // A new task restarts the count.
-        app.on_model(snap(t0 + Duration::from_secs(2), 2, 20));
+        app.on_model(snap(t0, 1, 0, true));
+        assert!(app.phase == Phase::Prompt);
+        app.on_model(snap(s(1), 1, 10, true));
+        assert!(app.phase == Phase::Generating);
+        assert_eq!(app.live_speed, None);
+        app.on_model(snap(s(2), 1, 40, true));
+        assert_eq!((app.gen_rate, app.live_speed), (30.0, Some(30.0)));
+        app.on_model(snap(s(3), 1, 60, true));
+        assert_eq!(app.live_speed, Some(25.0));
+        // A new task finishes the old one and restarts the count.
+        app.on_model(snap(s(4), 2, 20, true));
         assert_eq!(app.gen_rate, 20.0);
+        assert_eq!(app.gen_speeds.mean(20), Some(25.0));
+        assert_eq!(app.last_gen.as_ref().unwrap().tokens, 60.0);
+        app.on_model(snap(s(5), 2, 20, false));
+        assert!(app.phase == Phase::Idle);
     }
 
     fn counters(at: Instant, tokens: f64, seconds: f64, prompt: f64, prompt_s: f64) -> Snapshot {

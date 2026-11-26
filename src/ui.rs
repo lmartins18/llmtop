@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 
-use crate::app::{App, History};
+use crate::app::{App, History, Phase};
 use crate::collect::{Gpu, SensorKind};
 
 type Rgb = (u8, u8, u8);
@@ -108,9 +108,11 @@ impl<'a> Graph<'a> {
         Self { values: hist.last(area.width as usize * 2).collect(), max, grad }
     }
 
-    /// One thin bar per point, one per cell, so neighbours stay apart.
-    fn bars(hist: &History, area: Rect, max: f64, grad: &'a [Rgb; 3]) -> Self {
-        Self { values: hist.last(area.width as usize).flat_map(|v| [v, 0.0]).collect(), max, grad }
+    /// One thin bar per point, one per cell, so neighbours stay apart, with
+    /// `live` as the last bar.
+    fn bars(hist: &History, live: Option<f64>, area: Rect, max: f64, grad: &'a [Rgb; 3]) -> Self {
+        let n = (area.width as usize).saturating_sub(live.is_some() as usize);
+        Self { values: hist.last(n).chain(live).flat_map(|v| [v, 0.0]).collect(), max, grad }
     }
 }
 
@@ -288,18 +290,22 @@ fn draw_model(f: &mut Frame, area: Rect, app: &App) {
     // Over time: tokens per second of the clock, so idle stretches sit at zero.
     let top = nice_max(app.gen_hist.max(act.width as usize * 2).max(10.0));
     let name = m.name.clone().unwrap_or_else(|| "no model".into());
-    chart_head(f, act_head, vec![strong(name), dim("   now "), fg(rate(app.gen_rate)), dim(" tok/s")], top);
+    chart_head(f, act_head, vec![strong(name), dim("   over time")], top);
     f.render_widget(Graph::over_time(&app.gen_hist, act, top, &ACT_GRAD), act);
 
     // Per request: how fast each one generated, with the idle time left out.
-    let top = nice_max(app.gen_speeds.max(speed.width as usize).max(10.0));
-    let mut head = vec![dim(if app.per_request { "speed per request" } else { "speed while generating" })];
-    if let Some(v) = app.gen_speeds.last(1).next() {
-        head.extend([dim("   last "), fg(rate(v)), dim(" tok/s")]);
+    // The request in progress is the last bar and grows with it.
+    let live = app.live_speed.filter(|_| app.phase == Phase::Generating);
+    let top = nice_max(app.gen_speeds.max(speed.width as usize).max(live.unwrap_or(0.0)).max(10.0));
+    let mut head = vec![dim("speed per request")];
+    match (live, app.gen_speeds.last(1).next()) {
+        (Some(v), _) => head.extend([dim("   now "), tinted(rate(v), GREEN), dim(" tok/s")]),
+        (None, Some(v)) => head.extend([dim("   last "), fg(rate(v)), dim(" tok/s")]),
+        _ => {}
     }
     chart_head(f, speed_head, head, top);
-    if app.gen_speeds.last(1).next().is_some() {
-        f.render_widget(Graph::bars(&app.gen_speeds, speed, top, &GEN_GRAD), speed);
+    if live.is_some() || app.gen_speeds.last(1).next().is_some() {
+        f.render_widget(Graph::bars(&app.gen_speeds, live, speed, top, &GEN_GRAD), speed);
     } else {
         f.render_widget(Paragraph::new(dim("no finished requests yet")), speed);
     }
@@ -315,8 +321,14 @@ fn draw_model(f: &mut Frame, area: Rect, app: &App) {
         lines.push(row("status", vec![tinted(err.clone(), RED)]));
     } else if m.at.is_none() {
         lines.push(row("status", vec![dim("connecting")]));
-    } else if busy > 0 || app.gen_rate > 0.0 {
-        lines.push(row("status", vec![tinted("generating", GREEN)]));
+    } else if app.phase == Phase::Generating {
+        let mut value = vec![tinted("generating", GREEN)];
+        if let Some(v) = app.live_speed {
+            value.extend([dim(" at "), fg(rate(v)), dim(" tok/s")]);
+        }
+        lines.push(row("status", value));
+    } else if app.phase == Phase::Prompt {
+        lines.push(row("status", vec![tinted("reading the prompt", ACCENT)]));
     } else {
         let mut idle = vec![fg("idle")];
         if let (Some(at), Some(active)) = (m.at, app.last_active) {
@@ -613,11 +625,12 @@ mod tests {
             app.gen_speeds.push(26.0 + ((i * 7) % 9) as f64);
             app.prompt_speeds.push(800.0 + ((i * 13) % 70) as f64);
         }
-        app.per_request = true;
         app.last_gen = Some(crate::app::Finished { tokens: 412.0, speed: Some(31.2) });
         app.last_prompt = Some(crate::app::Finished { tokens: 18200.0, speed: Some(830.0) });
         app.model = crate::model::tests::snapshot();
         app.gen_rate = 31.7;
+        app.live_speed = Some(33.4);
+        app.phase = Phase::Generating;
         app
     }
 

@@ -2,7 +2,7 @@
 
 A btop-style terminal monitor for a machine that runs a local LLM. It shows the model's generation speed, slots and settings next to the machine's CPU, memory, GPU, temperatures and fans.
 
-The model panel has two charts. The top one shows tokens per second over time, so you can see when the model is busy. The bottom one has a bar for each finished request at the speed it generated, with the idle time between requests left out. That keeps the speed readable when an agent spends most of its time on tool calls.
+The model panel has two charts. The top one shows tokens per second over time, so you can see when the model is busy. The bottom one has a bar for each request at the speed it generated, counted from its first token, so the prompt and the idle time between requests are left out. The request in progress is the last bar and shows its speed live. That keeps the speed readable when an agent spends most of its time on tool calls.
 
 llmtop runs on your own computer. It reads the watched machine's hardware over your `ssh`, and the model numbers from the inference server's HTTP API. Nothing gets installed on the watched machine, and nothing is left running there when you quit.
 
