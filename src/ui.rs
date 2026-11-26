@@ -32,6 +32,7 @@ const CPU_GRAD: [Rgb; 3] = [GREEN, ACCENT, RED];
 const GPU_GRAD: [Rgb; 3] = [CYAN, PURPLE, RED];
 const MEM_GRAD: [Rgb; 3] = [BLUE, PURPLE, RED];
 const GEN_GRAD: [Rgb; 3] = [PURPLE, ACCENT, YELLOW];
+const ACT_GRAD: [Rgb; 3] = [BLUE, PURPLE, ACCENT];
 
 /// 24-bit colour when the terminal says it has it, else the nearest of the
 /// 256-colour cube (macOS Terminal, older tmux).
@@ -96,9 +97,21 @@ fn panel<'a>(title: &str, right: Vec<Span<'a>>) -> Block<'a> {
 /// A filled area graph drawn with braille dots, two points per cell, newest
 /// at the right edge.
 struct Graph<'a> {
-    hist: &'a History,
+    values: Vec<f64>,
     max: f64,
     grad: &'a [Rgb; 3],
+}
+
+impl<'a> Graph<'a> {
+    /// As much of `hist` as fits in `area`.
+    fn over_time(hist: &History, area: Rect, max: f64, grad: &'a [Rgb; 3]) -> Self {
+        Self { values: hist.last(area.width as usize * 2).collect(), max, grad }
+    }
+
+    /// One thin bar per point, one per cell, so neighbours stay apart.
+    fn bars(hist: &History, area: Rect, max: f64, grad: &'a [Rgb; 3]) -> Self {
+        Self { values: hist.last(area.width as usize).flat_map(|v| [v, 0.0]).collect(), max, grad }
+    }
 }
 
 impl Widget for Graph<'_> {
@@ -107,7 +120,7 @@ impl Widget for Graph<'_> {
             return;
         }
         let points = area.width as usize * 2;
-        let values: Vec<f64> = self.hist.last(points).collect();
+        let values = &self.values[self.values.len().saturating_sub(points)..];
         let offset = points - values.len();
         let dots = area.height as usize * 4;
         let height = |i: usize| -> usize {
@@ -196,6 +209,14 @@ fn count(n: f64) -> String {
     }
 }
 
+fn ago(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
+    }
+}
+
 fn rate(r: f64) -> String {
     if r >= 100.0 { format!("{r:.0}") } else { format!("{r:.1}") }
 }
@@ -259,27 +280,32 @@ fn draw_model(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    let [graph, info] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(38)]).spacing(2).areas(inner);
-    let [head, plot] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(graph);
-    let top = nice_max(app.gen_hist.max(plot.width as usize * 2).max(10.0));
+    let [graphs, info] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(38)]).spacing(2).areas(inner);
+    let [act_head, act, speed_head, speed] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(2), Constraint::Length(1), Constraint::Fill(3)])
+            .areas(graphs);
+
+    // Over time: tokens per second of the clock, so idle stretches sit at zero.
+    let top = nice_max(app.gen_hist.max(act.width as usize * 2).max(10.0));
     let name = m.name.clone().unwrap_or_else(|| "no model".into());
-    let scale = format!("{top:.0} tok/s ");
-    let [head_l, head_r] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(scale.len() as u16)]).areas(head);
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            strong(name),
-            dim("   generating "),
-            fg(rate(app.gen_rate)),
-            dim(" tok/s"),
-        ])),
-        head_l,
-    );
-    f.render_widget(Paragraph::new(dim(scale)), head_r);
-    f.render_widget(Graph { hist: &app.gen_hist, max: top, grad: &GEN_GRAD }, plot);
+    chart_head(f, act_head, vec![strong(name), dim("   now "), fg(rate(app.gen_rate)), dim(" tok/s")], top);
+    f.render_widget(Graph::over_time(&app.gen_hist, act, top, &ACT_GRAD), act);
+
+    // Per request: how fast each one generated, with the idle time left out.
+    let top = nice_max(app.gen_speeds.max(speed.width as usize).max(10.0));
+    let mut head = vec![dim(if app.per_request { "speed per request" } else { "speed while generating" })];
+    if let Some(v) = app.gen_speeds.last(1).next() {
+        head.extend([dim("   last "), fg(rate(v)), dim(" tok/s")]);
+    }
+    chart_head(f, speed_head, head, top);
+    if app.gen_speeds.last(1).next().is_some() {
+        f.render_widget(Graph::bars(&app.gen_speeds, speed, top, &GEN_GRAD), speed);
+    } else {
+        f.render_widget(Paragraph::new(dim("no finished requests yet")), speed);
+    }
 
     let row = |label: &str, value: Vec<Span<'static>>| {
-        let mut spans = vec![dim(fit(label, 11))];
+        let mut spans = vec![dim(fit(label, 12))];
         spans.extend(value);
         Line::from(spans)
     };
@@ -292,7 +318,11 @@ fn draw_model(f: &mut Frame, area: Rect, app: &App) {
     } else if busy > 0 || app.gen_rate > 0.0 {
         lines.push(row("status", vec![tinted("generating", GREEN)]));
     } else {
-        lines.push(row("status", vec![fg("idle")]));
+        let mut idle = vec![fg("idle")];
+        if let (Some(at), Some(active)) = (m.at, app.last_active) {
+            idle.push(dim(format!(" for {}", ago(at.duration_since(active).as_secs()))));
+        }
+        lines.push(row("status", idle));
     }
     if !m.slots.is_empty() {
         let mut cells = Vec::new();
@@ -305,13 +335,24 @@ fn draw_model(f: &mut Frame, area: Rect, app: &App) {
     if let Some(ctx) = m.ctx {
         lines.push(row("context", vec![fg(count(ctx as f64)), dim(" tokens")]));
     }
-    let metric = |name: &str| m.metric(name);
-    if let Some(v) = metric("predicted_tokens_seconds") {
+    let finished = |label: &str, f: &Option<crate::app::Finished>| {
+        f.as_ref().map(|f| {
+            let mut value = vec![fg(count(f.tokens)), dim(" tokens")];
+            if let Some(speed) = f.speed {
+                value.extend([dim(" at "), fg(rate(speed)), dim(" tok/s")]);
+            }
+            row(label, value)
+        })
+    };
+    lines.extend(finished("last reply", &app.last_gen));
+    lines.extend(finished("last prompt", &app.last_prompt));
+    if let Some(v) = app.gen_speeds.mean(20) {
         lines.push(row("avg gen", vec![fg(rate(v)), dim(" tok/s")]));
     }
-    if let Some(v) = metric("prompt_tokens_seconds") {
+    if let Some(v) = app.prompt_speeds.mean(20) {
         lines.push(row("avg prompt", vec![fg(rate(v)), dim(" tok/s")]));
     }
+    let metric = |name: &str| m.metric(name);
     if let (Some(run), Some(wait)) = (metric("requests_processing"), metric("requests_deferred")) {
         lines.push(row("requests", vec![fg(format!("{run:.0}")), dim(" running  "), fg(format!("{wait:.0}")), dim(" queued")]));
     }
@@ -327,9 +368,17 @@ fn draw_model(f: &mut Frame, area: Rect, app: &App) {
         lines.push(row("kv cache", value));
     }
     if m.at.is_some() && m.error.is_none() && !m.metrics_enabled {
-        lines.push(Line::from(dim("start the server with --metrics for averages")));
+        lines.push(Line::from(dim("start the server with --metrics for per-request speed")));
     }
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), info);
+}
+
+/// A chart's title line, with its scale at the right.
+fn chart_head(f: &mut Frame, area: Rect, title: Vec<Span<'static>>, top: f64) {
+    let scale = format!("{top:.0} tok/s ");
+    let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(scale.len() as u16)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(title)), l);
+    f.render_widget(Paragraph::new(dim(scale)), r);
 }
 
 /// Pairs "--flag value" arguments so each setting sits on one line.
@@ -413,7 +462,7 @@ fn draw_cpu(f: &mut Frame, area: Rect, app: &App) {
         spans.push(fg(format!("{:.2}", h.load[0])));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), head);
-    f.render_widget(Graph { hist: &app.cpu_hist, max: 100.0, grad: &CPU_GRAD }, plot);
+    f.render_widget(Graph::over_time(&app.cpu_hist, plot, 100.0, &CPU_GRAD), plot);
 
     let mut lines = vec![Vec::new(); rows as usize];
     for (i, pct) in cores.iter().enumerate().take(rows as usize * cols) {
@@ -454,7 +503,7 @@ fn draw_gpu(f: &mut Frame, area: Rect, title: &str, gpu: &Gpu, hist: &History) {
     spans.extend(meter(width, util / 100.0, &GPU_GRAD));
     spans.push(fg(format!(" {util:>3.0}%")));
     f.render_widget(Paragraph::new(Line::from(spans)), head);
-    f.render_widget(Graph { hist, max: 100.0, grad: &GPU_GRAD }, plot);
+    f.render_widget(Graph::over_time(hist, plot, 100.0, &GPU_GRAD), plot);
 
     let mut lines = Vec::new();
     if let (Some(used), Some(total)) = (gpu.vram_used, gpu.vram_total) {
@@ -507,7 +556,7 @@ fn draw_mem(f: &mut Frame, area: Rect, app: &App) {
     };
     f.render_widget(Paragraph::new(line("ram", used, h.mem_total)), ram);
     f.render_widget(Paragraph::new(line("swap", h.swap_total.saturating_sub(h.swap_free), h.swap_total)), swap);
-    f.render_widget(Graph { hist: &app.mem_hist, max: 100.0, grad: &MEM_GRAD }, plot);
+    f.render_widget(Graph::over_time(&app.mem_hist, plot, 100.0, &MEM_GRAD), plot);
 }
 
 fn draw_sensors(f: &mut Frame, area: Rect, app: &App) {
@@ -560,6 +609,13 @@ mod tests {
             app.gpu_hist[0].push(((i as f64) / 5.0).cos().abs() * 90.0);
             app.gen_hist.push(if i % 50 < 35 { 28.0 + (i % 6) as f64 } else { 0.0 });
         }
+        for i in 0..60 {
+            app.gen_speeds.push(26.0 + ((i * 7) % 9) as f64);
+            app.prompt_speeds.push(800.0 + ((i * 13) % 70) as f64);
+        }
+        app.per_request = true;
+        app.last_gen = Some(crate::app::Finished { tokens: 412.0, speed: Some(31.2) });
+        app.last_prompt = Some(crate::app::Finished { tokens: 18200.0, speed: Some(830.0) });
         app.model = crate::model::tests::snapshot();
         app.gen_rate = 31.7;
         app

@@ -2,6 +2,8 @@
 
 A btop-style terminal monitor for a machine that runs a local LLM. It shows the model's generation speed, slots and settings next to the machine's CPU, memory, GPU, temperatures and fans.
 
+The model panel has two charts. The top one shows tokens per second over time, so you can see when the model is busy. The bottom one has a bar for each finished request at the speed it generated, with the idle time between requests left out. That keeps the speed readable when an agent spends most of its time on tool calls.
+
 llmtop runs on your own computer. It reads the watched machine's hardware over your `ssh`, and the model numbers from the inference server's HTTP API. Nothing gets installed on the watched machine, and nothing is left running there when you quit.
 
 ## Build
@@ -45,7 +47,7 @@ On the watched machine, one shell loop reads these files every interval. It only
 From the inference server, llama.cpp's endpoints:
 
 - `/slots` for live generation speed and which slots are busy.
-- `/metrics` for average prompt and generation speed, token totals, queued requests and KV cache use. llama-server only serves it when started with `--metrics`.
+- `/metrics` for each finished request's prompt and generation speed, token totals, queued requests and KV cache use. llama-server only serves it when started with `--metrics`.
 - `/props` and `/health` for the model name, context size and default sampling settings.
 
 Servers that offer only some of these still show what they can.
