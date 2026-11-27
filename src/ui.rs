@@ -653,6 +653,64 @@ mod tests {
         }
     }
 
+    /// `cargo test screenshot -- --ignored` draws the sample screen above into
+    /// docs/screenshot.svg, in the real colours. Runs of one style on a row
+    /// become one text element, pinned to the cell grid with textLength.
+    #[test]
+    #[ignore]
+    fn screenshot() {
+        // SAFETY: this test runs alone (--ignored), before any colour is made.
+        unsafe { std::env::set_var("COLORTERM", "truecolor") };
+        let app = app();
+        let (w, h) = (140u16, 40u16);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let (cw, ch, pad, bg) = (8.4, 17.0, 14.0, "#1c1e26");
+        let hex = |c: Color, fallback: &str| match c {
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            _ => fallback.to_string(),
+        };
+        let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let (width, height) = (w as f64 * cw + pad * 2.0, h as f64 * ch + pad * 2.0);
+        let mut svg = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xml:space=\"preserve\" width=\"{width:.0}\" height=\"{height:.0}\" \
+             viewBox=\"0 0 {width:.0} {height:.0}\" font-family=\"JetBrains Mono, Menlo, Consolas, monospace\" font-size=\"14\">\n\
+             <rect width=\"100%\" height=\"100%\" rx=\"10\" fill=\"{bg}\"/>\n"
+        );
+        for y in 0..h {
+            let mut x = 0;
+            while x < w {
+                let first = &buf[(x, y)];
+                let mut end = x + 1;
+                while end < w && buf[(end, y)].fg == first.fg && buf[(end, y)].bg == first.bg && buf[(end, y)].modifier == first.modifier {
+                    end += 1;
+                }
+                let run: String = (x..end).map(|i| buf[(i, y)].symbol()).collect();
+                let (px, py, width) = (pad + x as f64 * cw, pad + y as f64 * ch, (end - x) as f64 * cw);
+                if !matches!(first.bg, Color::Reset) {
+                    svg += &format!("<rect x=\"{px:.1}\" y=\"{py:.1}\" width=\"{width:.1}\" height=\"{ch}\" fill=\"{}\"/>\n", hex(first.bg, bg));
+                }
+                if !run.trim().is_empty() {
+                    // One x per glyph, so a fallback font for the braille can't shift the row.
+                    let xs: Vec<String> = (x..end).map(|i| format!("{:.1}", pad + i as f64 * cw)).collect();
+                    let bold = if first.modifier.contains(Modifier::BOLD) { " font-weight=\"bold\"" } else { "" };
+                    svg += &format!(
+                        "<text x=\"{}\" y=\"{:.1}\" fill=\"{}\"{bold}>{}</text>\n",
+                        xs.join(" "),
+                        py + ch - 4.5,
+                        hex(first.fg, "#cbced0"),
+                        escape(&run)
+                    );
+                }
+                x = end;
+            }
+        }
+        svg += "</svg>\n";
+        std::fs::create_dir_all("docs").unwrap();
+        std::fs::write("docs/screenshot.svg", svg).unwrap();
+    }
+
     /// `cargo test preview -- --nocapture --ignored` prints the screen.
     #[test]
     #[ignore]
