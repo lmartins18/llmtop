@@ -105,6 +105,15 @@ fn poll(ep: &Endpoint, key: Option<&str>, props: &mut Option<Value>) -> Snapshot
     }
     snap.metrics_enabled = metrics.is_some();
     snap.metrics = metrics.as_deref().map(parse_metrics).unwrap_or_default();
+    // Strata answers /metrics with JSON unless asked for Prometheus text. Its
+    // /slots has no token count, but the JSON's "live" part does.
+    if let Some(json) = metrics.as_deref().filter(|m| m.trim_start().starts_with('{')).and_then(|m| serde_json::from_str::<Value>(m).ok()) {
+        let (slots, metrics) = parse_json_metrics(&json);
+        if !slots.is_empty() {
+            snap.slots = slots;
+        }
+        snap.metrics.extend(metrics);
+    }
     snap.settings = settings(props, &health);
 
     let status = health.get("status").and_then(Value::as_str).unwrap_or("");
@@ -159,6 +168,42 @@ fn parse_metrics(text: &str) -> HashMap<String, f64> {
             Some((name.split('{').next()?.to_string(), value))
         })
         .collect()
+}
+
+/// Strata's JSON /metrics. "live" is what the engine is doing now: one
+/// request, or one entry per slot with --parallel. "totals" are its counters
+/// since the start, mapped to llama.cpp's names so the rest reads them alike.
+fn parse_json_metrics(v: &Value) -> (Vec<Slot>, HashMap<String, f64>) {
+    let live = v.get("live").filter(|l| l.is_object());
+    let totals = v.get("totals").cloned().unwrap_or(Value::Null);
+    let num = |key: &str| totals.get(key).and_then(Value::as_f64);
+    // Requests finished so far: the next request gets the next number, which
+    // tells it apart from one that is still running.
+    let task = totals.get("requests").and_then(Value::as_i64);
+    let slot = |id: i64, s: &Value| Slot {
+        id,
+        busy: matches!(s.get("state").and_then(Value::as_str), Some("reading" | "generating" | "decoding")),
+        task,
+        decoded: Some(s.get("generated").and_then(Value::as_u64).unwrap_or(0)),
+    };
+    let slots = match live.and_then(|l| l.get("slots")).and_then(Value::as_array) {
+        Some(list) if !list.is_empty() => {
+            list.iter().map(|s| slot(s.get("slot").and_then(Value::as_i64).unwrap_or(0), s)).collect()
+        }
+        _ => live.map(|l| vec![slot(0, l)]).unwrap_or_default(),
+    };
+    let mut metrics = HashMap::new();
+    let mut put = |name: &str, value: Option<f64>| {
+        if let Some(n) = value {
+            metrics.insert(format!("llamacpp:{name}"), n);
+        }
+    };
+    put("tokens_predicted_total", num("output_tokens"));
+    put("tokens_predicted_seconds_total", num("decode_ms").map(|ms| ms / 1000.0));
+    // Prompt tokens the cache already held weren't read, as llama.cpp counts it.
+    put("prompt_tokens_total", num("prompt_tokens").map(|n| n - num("reused").unwrap_or(0.0)));
+    put("prompt_seconds_total", num("prompt_ms").map(|ms| ms / 1000.0));
+    (slots, metrics)
 }
 
 fn settings(props: &Value, health: &Value) -> Vec<(String, String)> {
@@ -262,6 +307,44 @@ llamacpp:requests_deferred 0
             ["slots=4", "context=65536", "build=b6000-abc123", "vision=no", "temperature=0.7", "top_k=20",
              "top_p=0.8", "min_p=0", "seed=4294967295"]
         );
+    }
+
+    #[test]
+    fn reads_strata_json_metrics() {
+        let v: Value = serde_json::from_str(
+            r#"{"engine": {"model": "inkling", "max_context": 131072},
+                "live": {"state": "generating", "generated": 57, "tok_s": 31.2, "prompt_tokens": 900},
+                "totals": {"requests": 4, "prompt_tokens": 5000, "reused": 2000, "output_tokens": 1200,
+                           "prompt_ms": 2500.0, "decode_ms": 40000.0}}"#,
+        )
+        .unwrap();
+        let (slots, metrics) = parse_json_metrics(&v);
+        assert_eq!(slots.len(), 1);
+        assert!(slots[0].busy);
+        assert_eq!((slots[0].task, slots[0].decoded), (Some(4), Some(57)));
+        let mut s = Snapshot::default();
+        s.metrics = metrics;
+        assert_eq!(s.metric("tokens_predicted_total"), Some(1200.0));
+        assert_eq!(s.metric("tokens_predicted_seconds_total"), Some(40.0));
+        assert_eq!(s.metric("prompt_tokens_total"), Some(3000.0));
+        assert_eq!(s.metric("prompt_seconds_total"), Some(2.5));
+
+        // --parallel: one entry per slot, "decoding" is its word for generating.
+        let v: Value = serde_json::from_str(
+            r#"{"live": {"state": "generating", "slots": [
+                  {"slot": 0, "state": "decoding", "generated": 12},
+                  {"slot": 1, "state": "idle", "held_tokens": 300}]},
+                "totals": {"requests": 1}}"#,
+        )
+        .unwrap();
+        let (slots, _) = parse_json_metrics(&v);
+        assert_eq!(slots.iter().map(|s| (s.id, s.busy, s.decoded)).collect::<Vec<_>>(),
+                   [(0, true, Some(12)), (1, false, Some(0))]);
+
+        // Idle: the slot is still there, so the end of a request is seen.
+        let v: Value = serde_json::from_str(r#"{"live": {"state": "idle", "generated": null}, "totals": {"requests": 5}}"#).unwrap();
+        let (slots, _) = parse_json_metrics(&v);
+        assert_eq!((slots[0].busy, slots[0].task, slots[0].decoded), (false, Some(5), Some(0)));
     }
 
     #[test]
