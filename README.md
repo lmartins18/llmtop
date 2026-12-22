@@ -18,7 +18,7 @@ Below it: CPU with a graph, per-core meters, load and package temperature; each 
 
 ## Build
 
-You need a stable Rust toolchain.
+Builds for macOS and Linux are on the [releases page](https://github.com/lmartins18/llmtop/releases). To build it yourself you need a stable Rust toolchain.
 
 ```sh
 cargo build --release
@@ -97,9 +97,12 @@ cargo test screenshot -- --ignored           # writes docs/screenshot.svg from t
 
 The screenshot above is drawn from the sample data in the tests, so the machine and model on it are made up.
 
-## Before this goes public
+## Still to do
 
-- Pick a licence.
-- Set up a release build in CI so there is a binary to download.
+- Build the release binaries in CI. For now I build them by hand.
 - HTTPS for servers behind a tunnel.
 - vLLM and Ollama metric names.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
